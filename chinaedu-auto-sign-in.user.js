@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         弘成·学起Plus学习助手｜自动签到·视频倍速·静音·自动下一节
 // @namespace    https://txfront.chinaedu.net/
-// @version      2.0.1
+// @version      2.0.2
 // @description  面向弘成、学起Plus配套学习平台的电脑网页端助手，支持直播自动签到、当前学期课程整理与学习进度展示、视频倍速、强制静音、断点续播及播放结束后自动下一节。
 // @tag          弘成
 // @tag          弘成教育
@@ -30,6 +30,7 @@
 // @match        https://mooc.zhichenghz.com/hcedu/schedule/*
 // @run-at       document-start
 // @grant        none
+// @license      All Rights Reserved
 // ==/UserScript==
 
 (() => {
