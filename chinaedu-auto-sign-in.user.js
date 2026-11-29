@@ -1,15 +1,62 @@
 // ==UserScript==
 // @name         弘成云直播自动签到
 // @namespace    https://txfront.chinaedu.net/
-// @version      1.2.1
-// @description  在弘成云直播的签到弹窗出现时，自动点击「立即签到」。
+// @version      2.0.0
+// @description  弘成直播自动签到、课程整理、视频倍速静音与自动下一节。
 // @match        https://txfront.chinaedu.net/cedulive/cedulivepcweb/*
-// @run-at       document-idle
+// @match        https://tyutstudent.sccchina.net/student/*
+// @match        https://rspcourse.chinaedu.net/*/play.html*
+// @match        https://lmstyut.sccchina.net/venus/study/*
+// @match        https://fjshare.chinaedu.net/course/courseWare.do*
+// @match        https://mooc.zhichenghz.com/hcedu/schedule/*
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
 (() => {
     'use strict';
+    if (location.hostname !== 'tyutstudent.sccchina.net') return;
+    const endpoint = '/student/student/coursestudy/getlist';
+    function matches(url) {
+        try { return new URL(url, location.href).pathname === endpoint; } catch { return false; }
+    }
+    function capture(data) {
+        if (!Array.isArray(data?.items)) return;
+        window.__chinaeduCourseList = data.items.map(item => ({
+            id: String(item.courseVersionID || ''),
+            name: item.versionName || item.courseName || '',
+            term: item.semesterName,
+            currentSemester: item.currentSemester,
+            completion: item.upToStandard,
+            progress: item.coursewareLearningProgress,
+            time: item.realCoursewarePlayTime,
+        }));
+        window.dispatchEvent(new Event('chinaedu-course-list'));
+    }
+    const originalOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (...args) {
+        const isCourseList = matches(args[1]);
+        if (isCourseList) this.addEventListener('load', () => {
+            if (this.status < 200 || this.status >= 300) return;
+            try { capture(this.responseType === 'json' ? this.response : JSON.parse(this.responseText)); } catch {}
+        }, { once: true });
+        return originalOpen.apply(this, args);
+    };
+    const originalFetch = window.fetch;
+    window.fetch = function (...args) {
+        const result = originalFetch.apply(this, args);
+        if (matches(args[0] instanceof Request ? args[0].url : args[0])) {
+            result.then(response => {
+                if (response.ok) response.clone().json().then(capture).catch(() => {});
+            }).catch(() => {});
+        }
+        return result;
+    };
+})();
+function initializeChinaeduAssistant() {
+(() => {
+    'use strict';
+    if (location.hostname !== 'txfront.chinaedu.net') return;
 
     const selector = '.sign-in-container .btn-sign-in';
     const clicked = new WeakSet();
@@ -97,3 +144,530 @@
     log('脚本已启动', { version: '1.2.1' });
     checkSignIn();
 })();
+
+(() => {
+    'use strict';
+    const learningOrigins = [
+        'https://tyutstudent.sccchina.net',
+        'https://lmstyut.sccchina.net',
+        'https://fjshare.chinaedu.net',
+        'https://rspcourse.chinaedu.net',
+        'https://mooc.zhichenghz.com',
+    ];
+    if (!learningOrigins.includes(location.origin)) return;
+    let automationJob = null;
+    let navigationStarted = false;
+    let playbackRequested = false;
+    function continueAutomation() {
+        if (!automationJob || navigationStarted) return;
+        for (const frame of document.querySelectorAll('iframe')) {
+            let origin;
+            try { origin = new URL(frame.src, location.href).origin; } catch { continue; }
+            if (learningOrigins.includes(origin)) {
+                frame.contentWindow?.postMessage({ channel: 'chinaedu-learning', type: 'job', job: automationJob }, origin);
+            }
+        }
+        if (location.hostname === 'lmstyut.sccchina.net' && location.pathname.endsWith('/index/study.do')) {
+            const heading = document.querySelector('h3')?.textContent.trim();
+            if (heading !== automationJob.course) return;
+            const entry = document.querySelector('a[onclick*="studyCoursewWare"]');
+            if (!entry) return;
+            navigationStarted = true;
+            entry.click();
+        }
+        if (location.hostname === 'rspcourse.chinaedu.net' && !playbackRequested &&
+            document.getElementById('chinaedu-learning-panel')) {
+            playbackRequested = true;
+            window.dispatchEvent(new Event('chinaedu-automation-ready'));
+        }
+    }
+    window.addEventListener('message', event => {
+        if (!learningOrigins.includes(event.origin) || event.data?.channel !== 'chinaedu-learning') return;
+        if (event.data.type === 'request') {
+            const children = [...document.querySelectorAll('iframe')].map(frame => frame.contentWindow);
+            if (!children.includes(event.source) && event.origin !== 'https://lmstyut.sccchina.net') return;
+            if (automationJob) event.source.postMessage({ channel: 'chinaedu-learning', type: 'job', job: automationJob }, event.origin);
+        }
+        if (event.data.type === 'job' && (event.source === window.parent || event.source === window.opener)) {
+            const job = event.data.job;
+            if (!job || typeof job.course !== 'string' || Date.now() - job.created > 3600000) return;
+            automationJob = job;
+            continueAutomation();
+        }
+    });
+    function requestAutomation() {
+        const target = window.parent !== window ? window.parent : window.opener;
+        if (!target || automationJob) return;
+        for (const origin of learningOrigins) target.postMessage({ channel: 'chinaedu-learning', type: 'request' }, origin);
+    }
+    requestAutomation();
+    document.addEventListener('load', continueAutomation, true);
+    new MutationObserver(continueAutomation).observe(document.documentElement, { childList: true, subtree: true });
+
+    if (!['tyutstudent.sccchina.net', 'rspcourse.chinaedu.net', 'mooc.zhichenghz.com'].includes(location.hostname)) return;
+    const mooc = location.hostname === 'mooc.zhichenghz.com';
+    const isPlayer = mooc || location.hostname === 'rspcourse.chinaedu.net';
+    const moocModel = () => document.querySelector('#app')?.__vue__;
+    const currentResourceId = () => mooc ? moocModel()?.currentVideo?.videoId : window.currResId;
+    if (document.getElementById('chinaedu-learning-panel')) return;
+
+    const storageKey = 'chinaedu-learning-settings';
+    let settings = { rate: 2, muted: true, autoNext: true };
+    try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || '{}');
+        settings = {
+            rate: [1, 1.25, 1.5, 2].includes(saved.rate) ? saved.rate : 2,
+            muted: saved.muted !== false,
+            autoNext: saved.autoNext !== false,
+        };
+    } catch {}
+    const host = document.createElement('div');
+    host.id = 'chinaedu-learning-panel';
+    Object.assign(host.style, { position: 'fixed', right: '16px', top: '16px', zIndex: '2147483647' });
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+        <style>
+        :host{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1d1d1f}
+        *{box-sizing:border-box}
+        .window{width:360px;max-width:calc(100vw - 32px);background:rgba(250,250,252,.96);backdrop-filter:blur(24px);border:1px solid #ffffffcc;border-radius:20px;box-shadow:0 18px 60px #18233a26,0 2px 8px #18233a0d;overflow:hidden}
+        .header{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid #00000008;cursor:grab;touch-action:none;user-select:none}
+        .header:active{cursor:grabbing}
+        .title{font-weight:600}.body{padding:12px 14px;max-height:calc(100vh - 110px);overflow:auto}
+        [hidden]{display:none!important}
+        button,select{font:inherit;margin:4px 4px 4px 0;padding:7px 12px;border:0;border-radius:10px;background:#e9e9ee;color:inherit;cursor:pointer}
+        button:hover{filter:brightness(.96)}button:focus-visible,input:focus-visible{outline:2px solid #007aff;outline-offset:2px}
+        #start{background:#007aff;color:white;font-weight:600;flex:1}input{accent-color:#007aff}
+        .actions{display:flex;gap:6px;margin-top:12px}.queue-tools{display:flex;align-items:center;gap:4px;margin:6px 0}
+        #selection{margin-left:auto;font-size:12px;color:#6e6e73}
+        #status{font-size:12px;color:#6e6e73}#courses{list-style:none;padding:0;margin:8px 0;max-height:310px}
+        #courses li{background:#fff;border:1px solid #00000006;border-radius:12px;margin:7px 0;padding:11px 12px}
+        #courses label{display:flex;align-items:center;gap:10px;cursor:pointer}#courses small{display:block;color:#86868b;font-size:11px}
+        #minimize{margin:0;width:32px;height:32px;border:0;border-radius:6px;background:#edf1f6;color:#202530;cursor:pointer}
+        label{display:block}p{margin:8px 0}ul{padding-left:20px;max-height:260px;overflow:auto}
+        </style>
+        <section class="window" aria-label="课程学习助手">
+        <div class="header"><span class="title">课程学习助手</span><button id="minimize" type="button" aria-label="缩小窗口" aria-expanded="true" title="缩小窗口">−</button></div>
+        <div class="body" id="body">
+        <div id="controls">
+        <label>播放速度 <select id="rate"><option value="1">1 倍</option><option value="1.25">1.25 倍</option><option value="1.5">1.5 倍</option><option value="2">2 倍</option></select></label>
+        <label><input id="muted" type="checkbox">强制静音</label>
+        <label><input id="autoNext" type="checkbox">播放结束后自动下一节</label>
+        </div><div class="queue-tools" id="queue-tools"><button id="select-all">全选</button><button id="invert">反选</button><span id="selection">已选 0 门</span></div>
+        <p id="status" role="status">等待课程加载</p><p id="actual-playback" hidden></p><ul id="courses"></ul>
+        <div class="actions"><button id="start">开始学习</button><button id="stop">暂停学习</button></div></div></section>`;
+    document.documentElement.append(host);
+    const status = root.getElementById('status');
+    const list = root.getElementById('courses');
+    const minimize = root.getElementById('minimize');
+    const header = root.querySelector('.header');
+    let drag = null;
+    function clampPosition(left, top) {
+        const rect = host.getBoundingClientRect();
+        host.style.right = 'auto';
+        host.style.left = Math.max(0, Math.min(left, innerWidth - rect.width)) + 'px';
+        host.style.top = Math.max(0, Math.min(top, innerHeight - rect.height)) + 'px';
+    }
+    header.addEventListener('pointerdown', event => {
+        if (event.target.closest('button') || event.button !== 0) return;
+        const rect = host.getBoundingClientRect();
+        drag = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+        header.setPointerCapture(event.pointerId);
+        event.preventDefault();
+    });
+    header.addEventListener('pointermove', event => {
+        if (drag) clampPosition(event.clientX - drag.x, event.clientY - drag.y);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        header.addEventListener(type, () => { drag = null; });
+    }
+    window.addEventListener('resize', () => {
+        const rect = host.getBoundingClientRect();
+        clampPosition(rect.left, rect.top);
+    });
+    minimize.onclick = () => {
+        const body = root.getElementById('body');
+        body.hidden = !body.hidden;
+        const label = body.hidden ? '展开窗口' : '缩小窗口';
+        minimize.textContent = body.hidden ? '+' : '−';
+        minimize.setAttribute('aria-label', label);
+        minimize.setAttribute('aria-expanded', String(!body.hidden));
+        minimize.title = label;
+        const rect = host.getBoundingClientRect();
+        clampPosition(rect.left, rect.top);
+    };
+    function report(text) {
+        status.textContent = text;
+        console.info('[弘成课程学习助手]', text);
+    }
+    function saveSettings() {
+        try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
+    }
+    for (const key of ['rate', 'muted', 'autoNext']) {
+        const input = root.getElementById(key);
+        if (key === 'rate') input.value = String(settings.rate);
+        else input.checked = settings[key];
+        input.addEventListener('change', () => {
+            settings[key] = key === 'rate' ? Number(input.value) : input.checked;
+            saveSettings();
+            if (key === 'autoNext' && !settings.autoNext) cancelNextLesson();
+            applyVideo();
+        });
+    }
+    let running = isPlayer;
+    let pausedByUser = false;
+    let boundVideo = null;
+    let activeId = '';
+    let switching = false;
+    let switchTimer = null;
+    let nextLessonTimer = null;
+    let pendingNextId = '';
+    function cancelNextLesson() {
+        clearTimeout(nextLessonTimer);
+        nextLessonTimer = null;
+        pendingNextId = '';
+    }
+    const completed = new Set();
+    let syncingRate = false;
+    const watchedFrames = new WeakSet();
+    const watchedDocuments = new WeakSet();
+    function watchVideoFrame() {
+        const frame = document.getElementById('frameVideo');
+        if (!frame) return;
+        if (!watchedFrames.has(frame)) {
+            watchedFrames.add(frame);
+            frame.addEventListener('load', () => {
+                watchVideoFrame();
+                bindVideo();
+            });
+        }
+        try {
+            const frameDocument = frame.contentDocument;
+            if (frameDocument?.documentElement && !watchedDocuments.has(frameDocument)) {
+                watchedDocuments.add(frameDocument);
+                new MutationObserver(bindVideo).observe(frameDocument.documentElement, {
+                    childList: true, subtree: true,
+                });
+            }
+        } catch {}
+    }
+    function video() {
+        const frame = document.getElementById('frameVideo');
+        try { return frame?.contentDocument?.querySelector('video') || document.querySelector('video'); }
+        catch { return null; }
+    }
+    function applyVideo() {
+        const media = video();
+        if (!media) return;
+        if (media.playbackRate !== settings.rate) media.playbackRate = settings.rate;
+        if (settings.muted && !media.muted) media.muted = true;
+        if (mooc && !syncingRate) {
+            const option = [...document.querySelectorAll('.m-popover-rate .item')]
+                .find(item => item.textContent.trim() === settings.rate + '倍速');
+            if (option && !option.classList.contains('z-sel')) {
+                syncingRate = true;
+                try { option.click(); } finally { syncingRate = false; }
+            }
+        }
+        const actual = root.getElementById('actual-playback');
+        actual.hidden = false;
+        actual.textContent = '实际播放 ' + media.playbackRate + ' 倍 · ' +
+            (media.muted || media.volume === 0 ? '已静音' : '有声音');
+    }
+    async function play() {
+        const media = video();
+        if (!media) return;
+        applyVideo();
+        if (media.ended) {
+            onEnded(media, activeId, true);
+            return;
+        }
+        try {
+            await media.play();
+            if (media.ended || media.paused) {
+                if (media.ended) onEnded(media, activeId, true);
+                else report('视频尚未开始播放，等待播放器就绪');
+                return;
+            }
+            report('正在播放，完成状态以平台记录为准');
+        } catch (error) {
+            if (error?.name === 'AbortError') {
+                report('播放器正在切换资源，等待就绪后自动播放');
+                return;
+            }
+            report('自动播放未成功：' + (error?.name || '播放器异常'));
+        }
+    }
+    function resources() {
+        if (mooc) return (moocModel()?.courseList || []).flatMap(chapter =>
+            chapter.videos.map(item => ({ ...item, id: item.videoId, name: chapter.name + ' / ' + item.name })));
+        const result = [];
+        function visit(node) {
+            for (const item of node.res || []) if (item.type === 'video') result.push(item);
+            for (const child of node.child || []) visit(child);
+        }
+        if (window.courseInfo) visit(window.courseInfo);
+        return result;
+    }
+    function renderChapters() {
+        const chapters = resources();
+        list.replaceChildren();
+        for (const chapter of chapters) {
+            const item = document.createElement('li');
+            item.textContent = chapter.name + (chapter.id === currentResourceId() ? ' · 当前' : '') +
+                (completed.has(chapter.id) ? ' · 本次已播完' : '');
+            if (mooc && chapter.studyProgress) {
+                const progress = document.createElement('small');
+                progress.textContent = (String(chapter.studyProgress.status) === '1' ? '平台已完成' : '平台未完成') +
+                    ' · 播放进度 ' + (chapter.studyProgress.playProcess ?? 0) + '%';
+                item.append(progress);
+            }
+            list.append(item);
+        }
+        return chapters;
+    }
+    function onEnded(media, id, playbackObserved) {
+        if (!media.ended || !playbackObserved || media !== boundVideo ||
+            id !== activeId || id !== currentResourceId() || switching || pendingNextId) return;
+        completed.add(id);
+        const chapters = renderChapters();
+        if (pausedByUser || !settings.autoNext) {
+            report('本节播放结束');
+            return;
+        }
+        const index = chapters.findIndex(item => item.id === id);
+        const next = chapters[index + 1];
+        if (index < 0 || !next) {
+            running = false;
+            report('本课程视频已到末节，请返回课程列表核对平台进度');
+            return;
+        }
+        if (!mooc && typeof window.refreshAll !== 'function') {
+            running = false;
+            report('当前课件不支持自动切换，请手动选择下一节');
+            return;
+        }
+        pendingNextId = id;
+        report('本节播放结束，5 秒后进入下一节');
+        nextLessonTimer = setTimeout(() => {
+            pendingNextId = '';
+            nextLessonTimer = null;
+            if (pausedByUser || !settings.autoNext || media !== boundVideo ||
+                id !== currentResourceId() || !media.ended) return;
+            switchLesson(next.id);
+        }, 5000);
+    }
+    function switchLesson(nextId) {
+        switching = true;
+        report('正在载入下一节');
+        try {
+            if (mooc) {
+                const model = moocModel();
+                const chapterIndex = model.courseList.findIndex(chapter => chapter.videos.some(item => item.videoId === nextId));
+                const item = model.courseList[chapterIndex].videos.find(item => item.videoId === nextId);
+                model.currentChapter = chapterIndex;
+                model.play(item);
+            } else {
+            const nextUrl = new URL(location.href);
+            nextUrl.searchParams.set('pos', '0');
+            history.replaceState(history.state, '', nextUrl.href);
+            window.refreshAll(nextId);
+            }
+            switchTimer = setTimeout(() => {
+                if (!switching) return;
+                running = false;
+                switching = false;
+                report('下一节加载超时，请检查网络后重新开始');
+            }, 20000);
+            bindVideo();
+        } catch {
+            switching = false;
+            running = false;
+            report('切换下一节失败，请手动选择章节');
+        }
+    }
+    function bindVideo() {
+        if (!isPlayer) return;
+        watchVideoFrame();
+        const media = video();
+        if (!media || media === boundVideo) return;
+        cancelNextLesson();
+        boundVideo = media;
+        activeId = currentResourceId();
+        switching = false;
+        clearTimeout(switchTimer);
+        const id = activeId;
+        if (mooc && window.player?.$off) {
+            const model = moocModel();
+            window.player.$off('onPlayEnd', model.onPlayEnd);
+            window.player.$on('onPlayEnd', () => {
+                if (model.currentVideo?.videoId !== id) return;
+                localStorage.removeItem('process_' + id);
+                model.playing = false;
+                model.doubleCheck = false;
+            });
+        }
+        applyVideo();
+        media.addEventListener('volumechange', applyVideo);
+        media.addEventListener('ratechange', applyVideo);
+        media.addEventListener('loadedmetadata', applyVideo);
+        media.addEventListener('playing', applyVideo);
+        media.addEventListener('canplay', () => {
+            if (running && !pausedByUser && media === boundVideo && media.paused && !media.ended) play();
+        }, { once: true });
+        let playbackObserved = false;
+        media.addEventListener('timeupdate', () => {
+            if (!media.paused && !media.seeking && !media.ended) playbackObserved = true;
+        });
+        media.addEventListener('ended', event => {
+            if (event.isTrusted) onEnded(media, id, playbackObserved);
+        });
+        media.addEventListener('error', () => {
+            running = false;
+            report('视频加载失败，已停止自动切换');
+        });
+        renderChapters();
+        report('播放器已就绪');
+        if (running) play();
+    }
+    root.getElementById('start').onclick = () => {
+        pausedByUser = false;
+        running = true;
+        bindVideo();
+        if (video()) play();
+        else report('等待视频播放器，请先选择视频章节');
+    };
+    window.addEventListener('chinaedu-automation-ready', () => {
+        if (!isPlayer || running) return;
+        running = true;
+        bindVideo();
+        if (video()) play();
+    });
+    root.getElementById('stop').onclick = () => {
+        pausedByUser = true;
+        running = false;
+        cancelNextLesson();
+        clearTimeout(switchTimer);
+        video()?.pause();
+        report('已暂停学习');
+    };
+    if (isPlayer) {
+        if (mooc && moocModel()?.tabPosition !== 'video') {
+            const tab = [...document.querySelectorAll('[role="tab"]')].find(item => item.textContent.trim() === '视频学习');
+            tab?.click();
+        }
+        function closeCourseIntroduction() {
+            const popup = document.getElementById('pop');
+            if (!popup?.getClientRects().length || !popup.textContent.includes('共建课程')) return;
+            popup.querySelector('.pop_close')?.click();
+        }
+        new MutationObserver(closeCourseIntroduction).observe(document.body, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'],
+        });
+        closeCourseIntroduction();
+        root.getElementById('queue-tools').hidden = true;
+        document.addEventListener('load', bindVideo, true);
+        const observer = new MutationObserver(bindVideo);
+        observer.observe(document.body, { childList: true, subtree: true });
+        bindVideo();
+        continueAutomation();
+    } else {
+        root.getElementById('controls').hidden = true;
+        const selected = new Set();
+        let availableCourses = [];
+        function updateSelection() {
+            root.getElementById('selection').textContent = '已选 ' + selected.size + ' 门';
+        }
+        function selectCourses(invert) {
+            for (const card of availableCourses) {
+                if (!card.button) continue;
+                if (invert && selected.has(card.name)) selected.delete(card.name);
+                else selected.add(card.name);
+            }
+            for (const input of list.querySelectorAll('input')) input.checked = selected.has(input.value);
+            updateSelection();
+        }
+        root.getElementById('select-all').onclick = () => selectCourses(false);
+        root.getElementById('invert').onclick = () => selectCourses(true);
+        root.getElementById('start').onclick = () => {
+            const queue = availableCourses.filter(card => selected.has(card.name));
+            if (!queue.length) return report('请先勾选需要学习的课程');
+            if (!queue[0].button) return report('课程入口尚未加载，请等待平台页面就绪');
+            try { localStorage.setItem('chinaedu-learning-queue', JSON.stringify(queue.map(card => card.name))); } catch {}
+            automationJob = { course: queue[0].name, created: Date.now() };
+            queue[0].button.click();
+            report('已打开 ' + queue[0].name + '，队列共 ' + queue.length + ' 门');
+        };
+        root.getElementById('stop').onclick = () => {
+            automationJob = null;
+            try { localStorage.removeItem('chinaedu-learning-queue'); } catch {}
+            report('学习队列已停止，已打开的视频可在播放器中暂停');
+        };
+        let previous = '';
+        function renderCourses() {
+            const apiCourses = window.__chinaeduCourseList;
+            if (!apiCourses) {
+                report('等待平台加载课程接口，请刷新学习页面');
+                return;
+            }
+            const names = [...document.querySelectorAll('.in-c-el-name')]
+                .filter(name => name.getClientRects().length > 0);
+            const cards = names.map(name => {
+                const info = name.closest('.in-c-el-right');
+                const card = info?.parentElement;
+                return {
+                    name: name.textContent.trim(),
+                    info,
+                    button: info?.querySelector('.videolearning-bt'),
+                };
+            });
+            const currentCourses = apiCourses.filter(course => Number(course.currentSemester) === 1).map(course => ({
+                ...course,
+                done: course.completion === '已达标',
+                button: cards.find(card => card.name === course.name)?.button,
+            }));
+            const currentTerm = currentCourses[0]?.term || '';
+            const signature = JSON.stringify(currentCourses.map(card => [card.id, card.term, card.name, card.completion, card.progress, card.time, Boolean(card.button)]));
+            if (signature === previous) return;
+            previous = signature;
+            availableCourses = currentCourses;
+            for (const name of selected) if (!currentCourses.some(card => card.name === name)) selected.delete(name);
+            list.replaceChildren();
+            for (const card of currentCourses) {
+                const item = document.createElement('li');
+                const label = document.createElement('label');
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.value = card.name;
+                checkbox.checked = selected.has(card.name);
+                checkbox.disabled = !card.button;
+                checkbox.onchange = () => {
+                    if (checkbox.checked) selected.add(card.name);
+                    else selected.delete(card.name);
+                    updateSelection();
+                };
+                const text = document.createElement('span');
+                text.textContent = card.name;
+                const state = document.createElement('small');
+                state.textContent = [card.completion || '状态未知', card.progress, card.time ? card.time.trim() + ' 分钟' : ''].filter(Boolean).join(' · ');
+                text.append(state);
+                label.append(checkbox, text);
+                item.append(label);
+                list.append(item);
+            }
+            const done = currentCourses.filter(card => card.done).length;
+            updateSelection();
+            report(currentCourses.length ? '第' + currentTerm + '学期，共 ' + currentCourses.length + ' 门课程，平台已达标 ' + done + ' 门' : '请进入学习课程列表');
+        }
+        new MutationObserver(renderCourses).observe(document.body, { childList: true, subtree: true });
+        window.addEventListener('hashchange', renderCourses);
+        window.addEventListener('chinaedu-course-list', renderCourses);
+        renderCourses();
+    }
+})();
+
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializeChinaeduAssistant, { once: true });
+} else {
+    initializeChinaeduAssistant();
+}
